@@ -58,3 +58,24 @@ export function resolveAnchorRow(
   }
   return prevIdx >= 0 ? { index: 0, exact: false } : null;
 }
+
+// アンカー行そのものが移動したか（行 D&D・他ユーザーの並べ替え, §8.8）。
+// 変化前後の両方に表示されている行の中で、アンカー行の直前・直後の行が「どちらも」変わったら移動とみなす。
+// 片側だけの変化（直前に別の行が移動してきた・隣が非表示になった等）は移動ではない。
+export function isAnchorMoved(
+  anchorId: string,
+  prevRowIds: readonly string[],
+  rowIds: readonly string[],
+): boolean {
+  const prevSet = new Set(prevRowIds);
+  const curSet = new Set(rowIds);
+  const neighbors = (ids: readonly string[], other: ReadonlySet<string>) => {
+    const common = ids.filter(id => id === anchorId || other.has(id));
+    const i = common.indexOf(anchorId);
+    return i < 0 ? null : { before: common[i - 1] ?? null, after: common[i + 1] ?? null };
+  };
+  const a = neighbors(prevRowIds, curSet);
+  const b = neighbors(rowIds, prevSet);
+  if (!a || !b) return false;
+  return a.before !== b.before && a.after !== b.after;
+}
