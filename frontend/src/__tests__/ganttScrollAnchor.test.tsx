@@ -124,4 +124,47 @@ describe('行数変化時の先頭行維持（§8.8）', () => {
     fireEvent.click(getByLabelText('全て展開'));
     expect(panel.scrollTop).toBe(60 * ROW_H);
   });
+
+  it('一致 0 件を挟んでもアンカーを保持し、検索解除で元の行に戻る', () => {
+    const { panel } = renderChart();
+    userScroll(panel, 40 * ROW_H);  // Row-041-odd
+    setSearch('zzz');               // 0 件
+    // 実ブラウザでは内容が縮んで scrollTop が 0 にクランプされ scroll イベントが発火する（jsdom では手動で再現）
+    userScroll(panel, 0);
+    setSearch('');
+    expect(panel.scrollTop).toBe(40 * ROW_H);
+  });
+
+  it('一番上の行そのものが移動（D&D 等）した場合は追従せずピクセル位置を維持する', () => {
+    const { panel } = renderChart();
+    userScroll(panel, 40 * ROW_H);  // Row-041-odd
+    // r41 を r60 の後ろへ移動（order を r60 と r61 の間に）
+    act(() => {
+      useTaskStore.setState({
+        tasks: useTaskStore.getState().tasks.map(t => t.id === 'r41' ? { ...t, order: 60.5 } : t),
+      });
+    });
+    expect(panel.scrollTop).toBe(40 * ROW_H);
+  });
+
+  it('一番上の行の直前に別の行が移動してきても先頭行を維持する', () => {
+    const { panel } = renderChart();
+    userScroll(panel, 40 * ROW_H);  // Row-041-odd（index 40）
+    // r90 を先頭付近（r5 と r6 の間）へ移動 → Row-041 は index 41 に下がる
+    act(() => {
+      useTaskStore.setState({
+        tasks: useTaskStore.getState().tasks.map(t => t.id === 'r90' ? { ...t, order: 5.5 } : t),
+      });
+    });
+    expect(panel.scrollTop).toBe(41 * ROW_H);
+  });
+
+  it('行高を変えても一番上の行を維持し、行内のずれは比で換算する', () => {
+    const { panel } = renderChart();
+    userScroll(panel, 40 * ROW_H + 18);
+    act(() => { useTaskStore.setState({ uiRowHeight: 24 }); });
+    expect(panel.scrollTop).toBe(40 * 24 + 12);
+    setSearch('odd');               // 続くフィルタも新しい行高で先頭行を維持
+    expect(panel.scrollTop).toBe(20 * 24 + 12);
+  });
 });
