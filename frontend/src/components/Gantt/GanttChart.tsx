@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import type { Task } from '../../types/task';
 import { useTaskStore } from '../../store/taskStore';
 import { filterTasks } from '../../utils/sort';
@@ -14,7 +14,7 @@ import { milestoneColorOf } from '../../utils/taskColors';
 import { mergeRefTasks } from '../../utils/refTasks';
 import { useRefData } from '../../hooks/useRefData';
 import { useProjectTaskData } from '../../hooks/useProjectTaskData';
-import { calcVisibleRange } from '../../utils/virtualRange';
+import { calcVisibleRange, resolveAnchorRow, isAnchorMoved } from '../../utils/virtualRange';
 import { useDowLabels } from '../../i18n/dow';
 import { useTranslation } from '../../i18n/useTranslation';
 import { ResourceView } from './ResourceView';
@@ -73,6 +73,16 @@ interface Props {
   onRemoveRef?: (refTaskId: string) => void;
   /** 参照を再読み込みする（コンテキストメニュー「参照を再読み込み」） */
   onRefreshRefs?: () => void;
+}
+
+/** scrollTop の位置で一番上に見えている行のアンカー（行 ID と行内のずれ, §8.8） */
+function anchorAt(
+  rows: readonly { task: { id: string } }[], scrollTop: number, rowHeight: number,
+): { id: string; offset: number } | null {
+  if (rowHeight <= 0) return null;
+  const idx = Math.max(0, Math.floor(scrollTop / rowHeight));
+  const row = rows[idx];
+  return row ? { id: row.task.id, offset: scrollTop - idx * rowHeight } : null;
 }
 
 export function GanttChart({
@@ -416,6 +426,10 @@ export function GanttChart({
   const [viewportH, setViewportH] = useState(800); // ResizeObserver 非対応環境のフォールバック
   const pendingScrollTopRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
+  // 先頭行アンカー（§8.8）: ユーザーのスクロール時に一番上の行 ID と行内のずれを記録する
+  const anchorRef = useRef<{ id: string; offset: number } | null>(null);
+  // アンカー復元でプログラム的に設定した scrollTop（その scroll イベントではアンカーを更新しない）
+  const programmaticScrollTopRef = useRef<number | null>(null);
 
   useEffect(() => {
     const el = ganttPanelRef.current;
@@ -434,11 +448,20 @@ export function GanttChart({
     if (ganttPanelRef.current) ganttPanelRef.current.scrollTop = 0;
     if (wbsBodyRef.current)    wbsBodyRef.current.scrollTop = 0;
     pendingScrollTopRef.current = 0;
+    anchorRef.current = null;
     setScrollTop(0);
   }, [projectId]);
 
   function handleScroll(e: React.UIEvent<HTMLDivElement>) {
     if (wbsBodyRef.current) wbsBodyRef.current.scrollTop = e.currentTarget.scrollTop;
+    // アンカーはユーザーのスクロールでのみ更新する（復元による scroll イベントは除外, §8.8）
+    const programmatic = programmaticScrollTopRef.current;
+    programmaticScrollTopRef.current = null;
+    if (programmatic === null || Math.abs(e.currentTarget.scrollTop - programmatic) >= 1) {
+      // 表示行 0 件（内容縮小で 0 にクランプ）では先頭行が無いのでアンカーを保持する
+      const anchor = anchorAt(flatRows, e.currentTarget.scrollTop, uiRowHeight);
+      if (anchor) anchorRef.current = anchor;
+    }
     if (workloadScrollRef.current) workloadScrollRef.current.scrollLeft = e.currentTarget.scrollLeft;
     // 可視範囲更新は rAF でスロットル（非対応環境は即時反映）
     pendingScrollTopRef.current = e.currentTarget.scrollTop;
@@ -451,6 +474,53 @@ export function GanttChart({
       });
     }
   }
+
+  // 表示行が変わったら（フィルタ・折りたたみ・WebSocket 反映など）一番上の行を維持する（§8.8）。
+  // 描画前（layout effect）にスクロール位置を合わせ、行が入れ替わるちらつきを出さない。
+  const prevFlatRowsRef = useRef(flatRows);
+  const prevRowHeightRef = useRef(uiRowHeight);
+  const prevAnchorProjectIdRef = useRef(projectId);
+  useLayoutEffect(() => {
+    const prev = prevFlatRowsRef.current;
+    const prevRowHeight = prevRowHeightRef.current;
+    prevFlatRowsRef.current = flatRows;
+    prevRowHeightRef.current = uiRowHeight;
+    if (prev === flatRows && prevRowHeight === uiRowHeight) return;
+    // プロジェクト切替は先頭リセット（上の effect）を優先する。
+    // 切替後に最初に表示行が変わった時点で判定し、アンカーを破棄して 1 回だけ復元を見送る。
+    if (prevAnchorProjectIdRef.current !== projectId) {
+      prevAnchorProjectIdRef.current = projectId;
+      anchorRef.current = null;
+      return;
+    }
+    const recorded = anchorRef.current ?? anchorAt(prev, pendingScrollTopRef.current, prevRowHeight);
+    const panel = ganttPanelRef.current;
+    if (!recorded || !panel) return;
+    const rowIds = flatRows.map(r => r.task.id);
+    const prevRowIds = prev.map(r => r.task.id);
+    // アンカー行そのものが移動（D&D 等）したら追従せず、ピクセル位置を維持してアンカーを取り直す
+    if (isAnchorMoved(recorded.id, prevRowIds, rowIds)) {
+      anchorRef.current = anchorAt(flatRows, panel.scrollTop, uiRowHeight) ?? recorded;
+      return;
+    }
+    // 行高が変わったら行内のずれを比で換算する
+    const anchor = prevRowHeight === uiRowHeight || prevRowHeight <= 0
+      ? recorded
+      : { id: recorded.id, offset: Math.floor(recorded.offset * uiRowHeight / prevRowHeight) };
+    const resolved = resolveAnchorRow(anchor.id, rowIds, rowNumberMap, prevRowIds);
+    if (!resolved) return;
+    // 代替行に合わせてもアンカーは書き換えない（元の行が再表示されたら元の行に戻す）
+    anchorRef.current = anchor;
+    const target = resolved.index * uiRowHeight + (resolved.exact ? anchor.offset : 0);
+    // 同じ位置なら代入しない（慣性スクロールを止めないため）
+    if (Math.abs(panel.scrollTop - target) < 1) return;
+    panel.scrollTop = target;
+    const actual = panel.scrollTop; // ブラウザのクランプ後の実値
+    programmaticScrollTopRef.current = actual;
+    if (wbsBodyRef.current) wbsBodyRef.current.scrollTop = actual;
+    pendingScrollTopRef.current = actual;
+    setScrollTop(actual);
+  }, [flatRows, projectId, rowNumberMap, uiRowHeight]);
 
   const { start: vStart, end: vEnd } = useMemo(
     () => calcVisibleRange(scrollTop, viewportH, uiRowHeight, flatRows.length),
