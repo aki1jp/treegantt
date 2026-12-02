@@ -43,7 +43,7 @@ beforeEach(() => {
     tasks: makeTasks(100), tasksOwnerProjectId: 'p1',
     needsReload: false,
     filterStatus: '', filterAssignee: '', filterPriority: '', filterSearch: '',
-    filterColor: '', filterOverdue: false,
+    filterColor: '', filterOverdue: '',
     zoomLevel: 'week', ganttStartDate: '', ganttPeriod: '3m',
     showResourceView: false, showCriticalPath: false,
     uiFontSize: 13, uiRowHeight: ROW_H,
